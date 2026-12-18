@@ -2334,18 +2334,6 @@ def main() -> None:
                 )
                 st.session_state["use_cleaned"] = use_cleaned
 
-        st.markdown('<div class="sidebar-section-label">Engine Status</div>', unsafe_allow_html=True)
-        if is_api_key_configured():
-            st.markdown(
-                '<div class="status-banner"><span class="status-dot status-dot-ok"></span><span>Groq LLM + Pandas Tools</span></div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                '<div class="status-banner"><span class="status-dot status-dot-warn"></span><span>Local Pandas Engine (Add key in .env)</span></div>',
-                unsafe_allow_html=True,
-            )
-
     selected_page = st.session_state["active_page"]
     eyebrow, page_title, page_sub = PAGE_META[selected_page]
     _render_page_header(eyebrow, page_title, page_sub)
