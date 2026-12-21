@@ -301,3 +301,4 @@ def generate_pdf_report(
         saved_path = str(out_file)
 
     return {"pdf_bytes": pdf_bytes, "saved_path": saved_path}
+
