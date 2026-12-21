@@ -288,13 +288,15 @@ class DataAnalystAgent:
         env_key, env_model = _load_env_config()
         self.api_key = (api_key or env_key).strip()
         self.model = (model or env_model or DEFAULT_MODEL).strip()
-        self.client: Optional[Groq] = Groq(api_key=self.api_key) if self.api_key else None
+        self.client: Optional[Groq] = (
+            Groq(api_key=self.api_key, timeout=25.0) if self.api_key else None
+        )
 
     def _build_system_prompt(self, df: pd.DataFrame) -> str:
         col_types = detect_column_types(df)
-        schema_lines = [f"- {col} ({df[col].dtype})" for col in df.columns[:60]]
-        if len(df.columns) > 60:
-            schema_lines.append(f"... and {len(df.columns) - 60} more columns.")
+        schema_lines = [f"- {col} ({df[col].dtype})" for col in df.columns[:35]]
+        if len(df.columns) > 35:
+            schema_lines.append(f"... and {len(df.columns) - 35} more columns.")
         schema_text = "\n".join(schema_lines)
 
         return (
@@ -309,10 +311,10 @@ class DataAnalystAgent:
             "5. Only reference exact column names present in the dataset schema below.\n\n"
             f"DATASET OVERVIEW:\n"
             f"- Rows: {df.shape[0]}, Columns: {df.shape[1]}\n"
-            f"- Numerical columns: {col_types['numerical']}\n"
-            f"- Categorical columns: {col_types['categorical']}\n"
-            f"- Datetime columns: {col_types['datetime']}\n"
-            f"- Boolean columns: {col_types['boolean']}\n\n"
+            f"- Numerical ({len(col_types['numerical'])}): {col_types['numerical'][:20]}\n"
+            f"- Categorical ({len(col_types['categorical'])}): {col_types['categorical'][:15]}\n"
+            f"- Datetime ({len(col_types['datetime'])}): {col_types['datetime'][:10]}\n"
+            f"- Boolean ({len(col_types['boolean'])}): {col_types['boolean'][:10]}\n\n"
             f"COLUMNS & DTYPES:\n{schema_text}"
         )
 
@@ -332,13 +334,24 @@ class DataAnalystAgent:
             return {"error": f"Invalid JSON arguments for tool '{tool_name}': {exc}"}
 
         if tool_name == "get_dataset_summary":
-            return tool_get_dataset_summary(df)
+            res = tool_get_dataset_summary(df)
+            if len(res.get("numerical_summary", [])) > 8:
+                res["numerical_summary"] = res["numerical_summary"][:8]
+                res["numerical_note"] = "Showing first 8 numerical columns; call calculate_statistics for others."
+            if len(res.get("categorical_summary", [])) > 8:
+                res["categorical_summary"] = res["categorical_summary"][:8]
+                res["categorical_note"] = "Showing first 8 categorical columns; call get_column_information for others."
+            return res
 
         if tool_name == "get_column_information":
             col = args.get("column_name")
             if col is not None and not isinstance(col, str):
                 return {"error": "'column_name' must be a string."}
-            return tool_get_column_information(df, column_name=col)
+            res = tool_get_column_information(df, column_name=col)
+            if col in (None, "") and len(res.get("columns", [])) > 20:
+                res["columns"] = res["columns"][:20]
+                res["note"] = "Showing first 20 columns; pass a specific column_name for details."
+            return res
 
         if tool_name == "calculate_statistics":
             col = args.get("column_name")
@@ -395,7 +408,12 @@ class DataAnalystAgent:
                 method = "pearson"
             if target is not None and not isinstance(target, str):
                 target = None
-            return tool_calculate_correlation(df, columns=cols, method=method, target_column=target)
+            res = tool_calculate_correlation(df, columns=cols, method=method, target_column=target)
+            matrix = res.get("correlation_matrix")
+            if isinstance(matrix, dict) and len(matrix) > 10:
+                res.pop("correlation_matrix", None)
+                res["note"] = "Full N×N matrix omitted for >10 columns; top_correlated_pairs provided."
+            return res
 
         if tool_name == "detect_missing_values":
             return tool_detect_missing_values(df)
@@ -478,13 +496,13 @@ class DataAnalystAgent:
             {"role": "system", "content": self._build_system_prompt(df)}
         ]
 
-        # Include recent conversation turns (text only) for context continuity
+        # Include recent conversation turns (text only, bounded length) for context continuity
         if chat_history:
-            for msg in chat_history[-8:]:
+            for msg in chat_history[-4:]:
                 role = msg.get("role")
                 content = msg.get("content")
                 if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
-                    messages.append({"role": role, "content": content})
+                    messages.append({"role": role, "content": content.strip()[:800]})
 
         messages.append({"role": "user", "content": user_query.strip()})
 
@@ -499,7 +517,7 @@ class DataAnalystAgent:
                     tools=AGENT_TOOLS,
                     tool_choice="auto",
                     temperature=0.1,
-                    max_tokens=2048,
+                    max_tokens=1600,
                 )
             except AuthenticationError:
                 return {
@@ -509,33 +527,29 @@ class DataAnalystAgent:
                     "error": "AuthenticationError",
                 }
             except RateLimitError:
-                return {
-                    "answer": "Groq API rate limit reached. Please wait a moment and try your query again.",
-                    "charts": charts,
-                    "tool_trace": tool_trace,
-                    "error": "RateLimitError",
-                }
+                return self._run_offline_query(
+                    user_query,
+                    df,
+                    notice="Groq API rate limit temporarily reached — answered instantly via Local Pandas Tool Engine.",
+                )
             except APIConnectionError:
-                return {
-                    "answer": "Could not connect to the Groq API. Please check your internet connection and try again.",
-                    "charts": charts,
-                    "tool_trace": tool_trace,
-                    "error": "APIConnectionError",
-                }
+                return self._run_offline_query(
+                    user_query,
+                    df,
+                    notice="Groq API unreachable — answered via Local Pandas Tool Engine.",
+                )
             except APIStatusError as exc:
-                return {
-                    "answer": f"Groq API returned an error (status {exc.status_code}). Please check your model name (`{self.model}`) and request.",
-                    "charts": charts,
-                    "tool_trace": tool_trace,
-                    "error": f"APIStatusError: {exc.status_code}",
-                }
-            except Exception as exc:
-                return {
-                    "answer": f"Unexpected error communicating with Groq API: {exc}",
-                    "charts": charts,
-                    "tool_trace": tool_trace,
-                    "error": str(exc),
-                }
+                return self._run_offline_query(
+                    user_query,
+                    df,
+                    notice=f"Groq API returned status {exc.status_code} — answered via Local Pandas Tool Engine.",
+                )
+            except Exception:
+                return self._run_offline_query(
+                    user_query,
+                    df,
+                    notice="Switched to Local Pandas Tool Engine for this query.",
+                )
 
             choice = response.choices[0]
             assistant_msg = choice.message
@@ -578,9 +592,12 @@ class DataAnalystAgent:
                 result = self._validate_and_execute_tool(fn_name, raw_args, df, charts)
                 result_json = json.dumps(result, default=str)
 
-                # Truncate overly large tool outputs to protect context limits
-                if len(result_json) > 12000:
-                    result_json = result_json[:12000] + '... [truncated]"}'
+                # Truncate overly large tool outputs cleanly as valid JSON to protect TPM limits
+                if len(result_json) > 4500:
+                    result_json = json.dumps(
+                        {"truncated": True, "preview": result_json[:4000]},
+                        default=str,
+                    )
 
                 tool_trace.append(
                     {
@@ -627,9 +644,14 @@ class DataAnalystAgent:
             "error": None,
         }
 
-    def _run_offline_query(self, user_query: str, df: pd.DataFrame) -> Dict[str, Any]:
+    def _run_offline_query(
+        self,
+        user_query: str,
+        df: pd.DataFrame,
+        notice: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
-        Deterministic Pandas tool-routing fallback when GROQ_API_KEY is not configured.
+        Deterministic Pandas tool-routing fallback when GROQ_API_KEY is missing or unavailable.
         Executes real validated analytical tools and generates charts with zero hallucinations.
         """
         q = (user_query or "").lower()
@@ -661,9 +683,11 @@ class DataAnalystAgent:
             if res["total_missing_cells"] == 0:
                 sections.append("**Missing Values Audit:** Zero missing values detected across all columns.")
             else:
+                total_cells = max(int(df.shape[0] * df.shape[1]), 1)
+                miss_pct = round((res["total_missing_cells"] / total_cells) * 100, 2)
                 lines = [
                     f"**Missing Values Audit:** Found **{res['total_missing_cells']:,}** missing cells "
-                    f"({res['missing_percentage']}%) across **{res['columns_with_missing_count']}** column(s):"
+                    f"({miss_pct}%) across **{res['columns_with_missing_count']}** column(s):"
                 ]
                 for item in res["columns_with_missing"][:8]:
                     lines.append(
@@ -730,9 +754,9 @@ class DataAnalystAgent:
             _record_tool("generate_visualization", {"chart_type": "line", "x": x_col, "y": y_col}, {"status": "ok"})
             if fig is not None:
                 charts.append(fig)
-            stats_res = tool_calculate_statistics(df, columns=[y_col])
-            _record_tool("calculate_statistics", {"columns": [y_col]}, stats_res)
-            col_s = (stats_res.get("numeric_statistics") or {}).get(y_col, {})
+            stats_res = tool_calculate_statistics(df, column_name=y_col)
+            _record_tool("calculate_statistics", {"column_name": y_col}, stats_res)
+            col_s = stats_res.get("statistics", {})
             sections.append(
                 f"**Time-Series Trend (`{y_col}` over `{x_col}`):**\n"
                 f"- Mean: **{col_s.get('mean')}** · Median: **{col_s.get('median')}** · "
@@ -743,16 +767,16 @@ class DataAnalystAgent:
             grp_col = mentioned_cat[0] if mentioned_cat else cat_cols[0]
             val_col = mentioned_num[0] if mentioned_num else num_cols[0]
             agg = "mean" if any(w in q for w in ("average", "avg", "mean")) else "sum"
-            res = tool_group_and_aggregate(df, group_by=[grp_col], agg_column=val_col, agg_func=agg, top_n=10)
+            res = tool_group_and_aggregate(df, group_by=grp_col, agg_column=val_col, agg_func=agg, limit=10)
             _record_tool(
                 "group_and_aggregate",
-                {"group_by": [grp_col], "agg_column": val_col, "agg_func": agg},
+                {"group_by": grp_col, "agg_column": val_col, "agg_func": agg, "limit": 10},
                 res,
             )
             rows = res.get("results") or []
             lines = [f"**{agg.title()} of `{val_col}` by `{grp_col}` (Top {len(rows)}):**"]
             for row in rows[:8]:
-                lines.append(f"- **{row.get(grp_col)}**: `{row.get(f'{val_col}_{agg}', row.get(val_col))}`")
+                lines.append(f"- **{row.get(grp_col)}**: `{row.get(f'{agg}_{val_col}', row.get(val_col))}`")
             sections.append("\n".join(lines))
             fig, _ = create_plotly_chart(
                 df,
@@ -776,17 +800,20 @@ class DataAnalystAgent:
             for ins in insights:
                 lines.append(f"- {ins}")
             if mentioned_num or num_cols:
-                target_cols = mentioned_num or num_cols[:4]
-                stats_res = tool_calculate_statistics(df, columns=target_cols)
-                _record_tool("calculate_statistics", {"columns": target_cols}, stats_res)
-                num_stats = stats_res.get("numeric_statistics") or {}
-                if num_stats:
-                    lines.append("\n**Key Numerical Metrics:**")
-                    for cname, st_vals in num_stats.items():
-                        lines.append(
+                target_cols = (mentioned_num or num_cols)[:4]
+                num_lines: List[str] = []
+                for cname in target_cols:
+                    stats_res = tool_calculate_statistics(df, column_name=cname)
+                    _record_tool("calculate_statistics", {"column_name": cname}, stats_res)
+                    st_vals = stats_res.get("statistics") or {}
+                    if st_vals:
+                        num_lines.append(
                             f"- `{cname}`: Mean = **{st_vals.get('mean')}**, Median = **{st_vals.get('median')}**, "
                             f"Min = **{st_vals.get('min')}**, Max = **{st_vals.get('max')}**"
                         )
+                if num_lines:
+                    lines.append("\n**Key Numerical Metrics:**")
+                    lines.extend(num_lines)
             sections.append("\n".join(lines))
             if cat_cols and num_cols:
                 fig, _ = create_plotly_chart(
@@ -800,10 +827,8 @@ class DataAnalystAgent:
                 if fig is not None:
                     charts.append(fig)
 
-        footer = (
-            "\n\n---\n*Executed via **Zero-Hallucination Local Pandas Tool Engine** "
-            "(add a `GROQ_API_KEY` in `.env` to unlock open-ended multi-step LLM synthesis).* "
-        )
+        note_text = notice or "Executed via **Zero-Hallucination Local Pandas Tool Engine**."
+        footer = f"\n\n---\n*{note_text}*"
         return {
             "answer": "\n\n".join(sections) + footer,
             "charts": charts,
