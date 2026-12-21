@@ -866,3 +866,4 @@ def tool_identify_outliers(
         return {"method": "zscore", "threshold": z_thresh, "columns": results}
 
     return detect_outliers_iqr(df, columns=target_cols, multiplier=threshold if threshold > 0 else 1.5)
+    
