@@ -210,6 +210,37 @@ def authenticate_user(
     )
 
 
+def get_or_create_default_workspace_user() -> Dict[str, Any]:
+    """Return the active default local workspace profile (creating one if empty)."""
+    init_db()
+    with _get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, username, email, full_name, created_at
+            FROM users
+            ORDER BY id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+    if row is not None:
+        return {
+            "id": int(row["id"]),
+            "username": row["username"],
+            "email": row["email"],
+            "full_name": row["full_name"],
+            "created_at": row["created_at"],
+        }
+
+    _, _, created = register_user(
+        username="workspace",
+        email="workspace@local.app",
+        full_name="Local Workspace",
+        password=os.urandom(16).hex(),
+    )
+    assert created is not None
+    return created
+
+
 def save_user_file(
     user_id: int,
     filename: str,
