@@ -514,3 +514,4 @@ def generate_matplotlib_report_charts(df: pd.DataFrame) -> List[Tuple[str, bytes
         charts.append((ax.get_title(), buf.getvalue()))
 
     return charts
+
