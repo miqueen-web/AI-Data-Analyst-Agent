@@ -23,14 +23,12 @@ from agent import (
     is_api_key_configured,
 )
 from auth_db import (
-    authenticate_user,
-    clear_user_chat_history,
     delete_user_file,
+    get_or_create_default_workspace_user,
     init_db,
     list_user_files,
     load_user_chat_history,
     read_user_file_bytes,
-    register_user,
     save_chat_message,
     save_user_file,
 )
@@ -804,29 +802,6 @@ def _init_session_state() -> None:
             st.session_state[k] = v
 
 
-def _reset_workspace_state() -> None:
-    """Clear active dataset/chat state without logging out."""
-    st.session_state["raw_df"] = None
-    st.session_state["cleaned_df"] = None
-    st.session_state["use_cleaned"] = False
-    st.session_state["dataset_name"] = None
-    st.session_state["active_file_id"] = None
-    st.session_state["last_upload_sig"] = None
-    st.session_state["cleaning_report"] = None
-    st.session_state["chat_history"] = []
-    st.session_state["ml_results"] = None
-    st.session_state["pdf_report"] = None
-    st.session_state["autopilot_summary"] = None
-    st.session_state["autopilot_charts"] = []
-    st.session_state["viz_selected_fig"] = None
-
-
-def _logout_user() -> None:
-    _reset_workspace_state()
-    st.session_state["current_user"] = None
-    st.session_state["active_page"] = "🤖 AI Analyst & Dashboard"
-
-
 def get_active_df() -> pd.DataFrame | None:
     """Return the active DataFrame (cleaned if toggled and available, else original)."""
     if st.session_state["use_cleaned"] and st.session_state["cleaned_df"] is not None:
@@ -867,41 +842,7 @@ def _load_uploaded_bytes(
     st.session_state["autopilot_summary"] = None
     st.session_state["autopilot_charts"] = []
     st.session_state["viz_selected_fig"] = None
-
-    if user is not None:
-        restored = load_user_chat_history(user["id"], dataset_name=clean_name)
-        st.session_state["chat_history"] = restored
-    else:
-        st.session_state["chat_history"] = []
-
-
-def _hydrate_user_workspace(user: Dict[str, Any]) -> None:
-    """
-    On successful login/signup, restore the user's most recently opened uploaded
-    dataset and previous chat history from SQLite backend.
-    """
-    _reset_workspace_state()
-    st.session_state["current_user"] = user
-    user_id = int(user["id"])
-
-    recent_files = list_user_files(user_id, limit=20)
-    loaded_recent = False
-    for rf in recent_files:
-        file_res = read_user_file_bytes(user_id, rf["id"])
-        if file_res is not None:
-            fname, fbytes = file_res
-            try:
-                _load_uploaded_bytes(fbytes, fname, save_upload=False, file_id=rf["id"])
-                loaded_recent = True
-                break
-            except Exception:
-                continue
-
-    if not loaded_recent or not st.session_state["chat_history"]:
-        # Also restore any recent chat history across sessions if dataset-specific history was empty
-        all_recent_chats = load_user_chat_history(user_id, dataset_name=None, limit=50)
-        if all_recent_chats and not st.session_state["chat_history"]:
-            st.session_state["chat_history"] = all_recent_chats
+    st.session_state["chat_history"] = []
 
 
 def _pick_best_ml_target(df: pd.DataFrame) -> str:
@@ -1067,12 +1008,6 @@ def _render_section_heading(title: str, meta: str = "") -> None:
 
 def _render_page_header(eyebrow: str, title: str, subtitle: str) -> None:
     active_df = get_active_df()
-    user = st.session_state.get("current_user")
-    user_pill = (
-        f'<span class="mini-pill mini-pill-indigo">@{html.escape(user["username"])}</span>'
-        if user
-        else ""
-    )
     if active_df is not None:
         ds_name = html.escape(st.session_state.get("dataset_name") or "Dataset")
         is_cleaned = bool(st.session_state["use_cleaned"] and st.session_state["cleaned_df"] is not None)
@@ -1080,14 +1015,13 @@ def _render_page_header(eyebrow: str, title: str, subtitle: str) -> None:
         mode_cls = "mini-pill-emerald" if is_cleaned else "mini-pill-indigo"
         health = compute_data_health_score(active_df)
         badges_html = (
-            f"{user_pill}"
             f'<span class="mini-pill">{ds_name}</span>'
             f'<span class="mini-pill">{active_df.shape[0]:,} × {active_df.shape[1]}</span>'
             f'<span class="mini-pill mini-pill-cyan">Health: {health["score"]}/100 ({health["grade"]})</span>'
             f'<span class="mini-pill {mode_cls}">{mode_label}</span>'
         )
     else:
-        badges_html = f'{user_pill}<span class="mini-pill mini-pill-amber">No Dataset Loaded</span>'
+        badges_html = '<span class="mini-pill mini-pill-amber">No Dataset Loaded</span>'
 
     st.markdown(
         f"""
@@ -1119,8 +1053,8 @@ def _render_specialities_grid() -> None:
         ),
         (
             "Persistent Workspace",
-            "🔐 Saved Files & Chat History",
-            "SQLite-backed accounts automatically save your uploaded datasets, chat threads, and interactive Plotly charts across sessions.",
+            "💾 Saved Files & Chat History",
+            "SQLite-backed storage automatically saves your uploaded datasets, chat threads, and interactive Plotly charts across sessions.",
         ),
         (
             "Leakage-Free ML",
@@ -1194,102 +1128,6 @@ def _require_dataset_notice() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Authentication Portal (Sign Up & Login)
-# ---------------------------------------------------------------------------
-
-
-def _render_auth_screen() -> None:
-    """Render the Sign In / Sign Up portal backed by SQLite."""
-    st.markdown(
-        """
-        <div style="max-width: 1120px; margin: 1.5rem auto 0 auto;">
-            <div class="page-eyebrow">Secure Analytics Workspace</div>
-            <h1 class="welcome-title" style="margin-bottom: 0.35rem;">📊 AI Data Analyst Agent</h1>
-            <p class="page-subtitle" style="margin-bottom: 1.4rem;">
-                Sign in or create an account to save your uploaded datasets, AI analyst conversations, and interactive charts in the backend.
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    left_col, right_col = st.columns([1.15, 1], gap="large")
-    with left_col:
-        st.markdown(
-            """
-            <div class="auth-hero-panel">
-                <span class="speciality-tag">Zero-Manual-Work AI &amp; BI Suite</span>
-                <h2 style="color: #F8FAFC; font-size: 1.45rem; margin: 0.3rem 0 0.5rem 0;">
-                    Your Personal Data Workspace, Persisted Automatically
-                </h2>
-                <p style="color: #94A3B8; font-size: 0.9rem; line-height: 1.55; margin-bottom: 0.9rem;">
-                    Pick up right where you left off. Every uploaded spreadsheet and AI analyst conversation is stored securely per user account.
-                </p>
-                <div class="auth-bullet">
-                    <span>🤖</span>
-                    <div><strong>AI Analyst on Screen #1:</strong> Chat directly with your data using 9 validated Pandas tools &amp; interactive Plotly charts.</div>
-                </div>
-                <div class="auth-bullet">
-                    <span>📁</span>
-                    <div><strong>Recent Uploaded Files:</strong> Switch seamlessly between your previously uploaded CSV &amp; Excel files in one click.</div>
-                </div>
-                <div class="auth-bullet">
-                    <span>⚡</span>
-                    <div><strong>1-Click Full Auto-Pilot:</strong> Clean data, render top visuals, benchmark AutoML models, and build PDF reports automatically.</div>
-                </div>
-                <div class="auth-bullet">
-                    <span>💬</span>
-                    <div><strong>Saved Chat Threads:</strong> Your questions, answers, tool traces, and charts are restored whenever you log back in.</div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    with right_col:
-        with st.container(border=True):
-            tab_login, tab_signup = st.tabs(["🔑 Sign In", "✨ Sign Up"])
-
-            with tab_login:
-                st.markdown("#### Welcome Back")
-                with st.form("login_form", clear_on_submit=False):
-                    login_id = st.text_input("Username or Email", placeholder="e.g., minu or minu@example.com")
-                    login_pw = st.text_input("Password", type="password", placeholder="Enter your password")
-                    login_submitted = st.form_submit_button("🔑 Sign In to Workspace", type="primary", width="stretch")
-
-                if login_submitted:
-                    ok, msg, user_dict = authenticate_user(login_id, login_pw)
-                    if ok and user_dict is not None:
-                        _hydrate_user_workspace(user_dict)
-                        st.success(msg)
-                        st.rerun()
-                    else:
-                        st.error(msg)
-
-            with tab_signup:
-                st.markdown("#### Create Your Account")
-                with st.form("signup_form", clear_on_submit=False):
-                    su_name = st.text_input("Full Name", placeholder="e.g., Minu Nair")
-                    su_username = st.text_input("Username", placeholder="3–32 chars (letters, numbers, _ . -)")
-                    su_email = st.text_input("Email Address", placeholder="you@example.com")
-                    su_pw = st.text_input("Password", type="password", placeholder="Minimum 6 characters")
-                    su_pw2 = st.text_input("Confirm Password", type="password", placeholder="Re-enter password")
-                    signup_submitted = st.form_submit_button("✨ Create Account & Enter", type="primary", width="stretch")
-
-                if signup_submitted:
-                    if su_pw != su_pw2:
-                        st.error("Passwords do not match.")
-                    else:
-                        ok, msg, user_dict = register_user(su_username, su_email, su_name, su_pw)
-                        if ok and user_dict is not None:
-                            _hydrate_user_workspace(user_dict)
-                            st.success(msg)
-                            st.rerun()
-                        else:
-                            st.error(msg)
-
-
-# ---------------------------------------------------------------------------
 # Navigation Pages (AI Analyst & Dashboard is the #1 First Option)
 # ---------------------------------------------------------------------------
 
@@ -1342,23 +1180,27 @@ PAGE_META = {
 
 
 def _render_embedded_ai_chat(df: pd.DataFrame) -> None:
-    """Render the interactive AI Analyst Chat directly on the Dashboard with SQLite persistence."""
+    """Render the interactive AI Analyst Chat directly on the Dashboard starting with a fresh New Chat."""
     user = st.session_state.get("current_user")
     dataset_name = st.session_state.get("dataset_name")
 
-    hdr_col, mode_col, clr_col = st.columns([2.2, 2.2, 0.9])
+    saved_history = (
+        load_user_chat_history(user["id"], dataset_name=dataset_name)
+        if user is not None and len(st.session_state["chat_history"]) == 0
+        else []
+    )
+
+    hdr_col, btn_prev_col, btn_new_col = st.columns([3.4, 1.0, 0.9], vertical_alignment="bottom")
     with hdr_col:
-        _render_section_heading("🤖 AI Data Analyst Chat", "Persisted to your account")
-    with mode_col:
-        if is_api_key_configured():
-            st.caption("🟢 Live Groq LLM (`openai/gpt-oss-20b`) + 9 Validated Pandas Tools")
-        else:
-            st.caption("🟡 Instant Local Pandas Tool Engine active (add `GROQ_API_KEY` in `.env` for full LLM mode)")
-    with clr_col:
-        if st.button("🗑️ Clear Chat", width="stretch"):
+        _render_section_heading("🤖 AI Data Analyst Chat", "New Chat · Ask anything or click a smart prompt")
+    with btn_prev_col:
+        if saved_history:
+            if st.button("📜 Previous Chat", key="load_prev_chat_btn", width="stretch"):
+                st.session_state["chat_history"] = saved_history
+                st.rerun()
+    with btn_new_col:
+        if st.button("✨ New Chat", key="new_chat_btn", width="stretch"):
             st.session_state["chat_history"] = []
-            if user is not None:
-                clear_user_chat_history(user["id"], dataset_name=dataset_name)
             st.rerun()
 
     smart_prompts = _build_smart_prompts(df)
@@ -1491,21 +1333,6 @@ def _render_dashboard_page() -> None:
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Could not load sample dataset: {exc}")
-
-        if user is not None:
-            _render_recent_files_cards(user["id"])
-
-            if st.session_state.get("chat_history"):
-                with st.expander("💬 Previous Chat History from Your Account", expanded=True):
-                    for msg_idx, msg in enumerate(st.session_state["chat_history"][-10:]):
-                        with st.chat_message(msg["role"]):
-                            if msg.get("dataset_name") or msg.get("created_at"):
-                                st.caption(
-                                    f"Dataset: `{msg.get('dataset_name') or 'Session'}` · {msg.get('created_at', '')}"
-                                )
-                            st.markdown(msg["content"])
-                            for c_idx, fig in enumerate(msg.get("charts", [])):
-                                st.plotly_chart(fig, width="stretch", key=f"empty_hist_chart_{msg_idx}_{c_idx}")
 
         _render_section_heading("What Makes This Project Special", "4 Core Engineering Pillars")
         _render_specialities_grid()
@@ -2205,10 +2032,10 @@ def main() -> None:
     init_db()
     _init_session_state()
 
-    current_user = st.session_state.get("current_user")
-    if current_user is None:
-        _render_auth_screen()
-        return
+    if st.session_state["current_user"] is None:
+        st.session_state["current_user"] = get_or_create_default_workspace_user()
+
+    current_user = st.session_state["current_user"]
 
     with st.sidebar:
         st.markdown(
@@ -2223,23 +2050,6 @@ def main() -> None:
             """,
             unsafe_allow_html=True,
         )
-
-        initials = "".join(part[0].upper() for part in (current_user["full_name"] or current_user["username"]).split()[:2]) or "U"
-        st.markdown(
-            f"""
-            <div class="user-profile-card">
-                <div class="user-avatar">{html.escape(initials)}</div>
-                <div>
-                    <div class="user-meta-name">{html.escape(current_user['full_name'])}</div>
-                    <div class="user-meta-handle">@{html.escape(current_user['username'])}</div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        if st.button("🚪 Sign Out", key="logout_btn", width="stretch"):
-            _logout_user()
-            st.rerun()
 
         st.markdown('<div class="sidebar-section-label">Workspace</div>', unsafe_allow_html=True)
         with st.container(key="workspace_nav"):
